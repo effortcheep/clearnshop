@@ -1,6 +1,6 @@
 {
-  "name": "净序 · 门店清洁合规比对平台",
-  "description": "自动同步多门店清洁作业记录并生成多维度数据对比报表，助力管理者实时评估各门店清洁合规水平与异常整改。",
+  "name": "CleanShop · 门店地址清洗与比对平台",
+  "description": "支持上传更新门店总库 CSV（自动去重与地址结构化），并上传外部 Excel/CSV 待比对表执行同址判定、硬规则校验、Top3 候选核查与结果导出。",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
