@@ -16,6 +16,8 @@ import {
   formatShortDateTime,
 } from '../utils/analytics';
 
+import { buildReportCsvContent } from '../utils/cleaningEngine';
+
 interface ReportViewProps {
   stores: StoreInfo[];
   records: CleaningRecord[];
@@ -98,17 +100,16 @@ export function ReportView({
   }, [scopedRecords, storeMetrics, threshold]);
 
   const handleExportCsv = () => {
-    const params = new URLSearchParams({
-      days: String(periodDays),
-      region: regionFilter,
-    });
-    const url = `/api/reports/export?${params.toString()}`;
+    const csv = buildReportCsvContent(stores, records, periodDays, regionFilter);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = `门店清洁合规对比报表-${periodDays}天.csv`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
+    URL.revokeObjectURL(url);
   };
 
   const handlePrint = () => {

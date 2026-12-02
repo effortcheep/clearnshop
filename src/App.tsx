@@ -17,6 +17,13 @@ import {
   SyncConfig,
   ZoneId,
 } from './types/cleaning';
+import {
+  buildInitialWorkspaceState,
+  evaluateRecordScore,
+  executeSyncPass,
+  importCsvIntoState,
+} from './utils/cleaningEngine';
+import { ZONE_MAP } from './types/cleaning';
 import { formatTimeOnly } from './utils/analytics';
 import { OverviewView } from './components/OverviewView';
 import { CompareView } from './components/CompareView';
@@ -28,6 +35,8 @@ import { NewRecordModal } from './components/NewRecordModal';
 
 type NavTab = 'overview' | 'compare' | 'records' | 'sync' | 'report';
 
+const LOCAL_STORAGE_KEY = 'jingxu_cleaning_workspace_v1';
+
 const NAV_ITEMS: { id: NavTab; label: string; icon: typeof BarChart3 }[] = [
   { id: 'overview', label: '合规总览', icon: BarChart3 },
   { id: 'compare', label: '门店比对', icon: GitCompareArrows },
@@ -36,8 +45,34 @@ const NAV_ITEMS: { id: NavTab; label: string; icon: typeof BarChart3 }[] = [
   { id: 'report', label: '对比报表', icon: FileSpreadsheet },
 ];
 
+function loadLocalWorkspace(): CleaningWorkspaceState {
+  try {
+    const raw = window.localStorage.getItem(LOCAL_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as CleaningWorkspaceState;
+      if (Array.isArray(parsed.stores) && Array.isArray(parsed.records)) {
+        return parsed;
+      }
+    }
+  } catch {
+    // Ignore storage read error
+  }
+  const initial = buildInitialWorkspaceState();
+  saveLocalWorkspace(initial);
+  return initial;
+}
+
+function saveLocalWorkspace(state: CleaningWorkspaceState): void {
+  try {
+    window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota error
+  }
+}
+
 export default function App() {
   const [workspace, setWorkspace] = useState<CleaningWorkspaceState | null>(null);
+  const [localMode, setLocalMode] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -67,12 +102,21 @@ export default function App() {
   const fetchInitialState = useCallback(async () => {
     try {
       const res = await fetch('/api/state');
-      if (!res.ok) throw new Error('无法获取门店清洁数据');
+      const contentType = res.headers.get('content-type') ?? '';
+      if (!res.ok || !contentType.includes('application/json')) {
+        throw new Error('STATIC_FALLBACK');
+      }
       const data = (await res.json()) as CleaningWorkspaceState;
       setWorkspace(data);
+      setLocalMode(false);
       setLoadError(null);
-    } catch (err) {
-      setLoadError(err instanceof Error ? err.message : '数据加载失败');
+    } catch {
+      // Static deployment (e.g. Vercel): run full client-side persisted engine
+      const localState = loadLocalWorkspace();
+      setWorkspace(localState);
+      setLocalMode(true);
+      setSseConnected(true);
+      setLoadError(null);
     } finally {
       setLoading(false);
     }
@@ -82,8 +126,9 @@ export default function App() {
     fetchInitialState();
   }, [fetchInitialState]);
 
-  // Subscribe to real-time SSE auto-sync stream from Express backend
+  // Subscribe to real-time SSE auto-sync stream when backed by Express server
   useEffect(() => {
+    if (localMode || loading) return;
     const es = new EventSource('/api/sync/stream');
     es.addEventListener('connected', () => {
       setSseConnected(true);
@@ -102,11 +147,33 @@ export default function App() {
     return () => {
       es.close();
     };
-  }, []);
+  }, [localMode, loading]);
+
+  // Browser-side auto-sync scheduler when running in static deployment mode
+  useEffect(() => {
+    if (!localMode || !workspace?.syncConfig.autoSyncEnabled) return;
+    const intervalMs = workspace.syncConfig.intervalSeconds * 1000;
+    const timer = window.setInterval(() => {
+      setWorkspace((curr) => {
+        if (!curr) return curr;
+        const { nextState } = executeSyncPass(curr, 'auto_scheduler');
+        saveLocalWorkspace(nextState);
+        return nextState;
+      });
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [localMode, workspace?.syncConfig.autoSyncEnabled, workspace?.syncConfig.intervalSeconds]);
 
   const handleSyncAll = async () => {
     setIsSyncing(true);
     try {
+      if (localMode && workspace) {
+        const { nextState, log } = executeSyncPass(workspace, 'manual_all');
+        saveLocalWorkspace(nextState);
+        setWorkspace(nextState);
+        showNotice(`同步完成：新增 ${log.newRecords} 条门店清洁记录`);
+        return;
+      }
       const res = await fetch('/api/sync/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -124,6 +191,13 @@ export default function App() {
   };
 
   const handleSyncStore = async (storeId: string) => {
+    if (localMode && workspace) {
+      const { nextState, log } = executeSyncPass(workspace, 'manual_store', storeId);
+      saveLocalWorkspace(nextState);
+      setWorkspace(nextState);
+      showNotice(log.summary);
+      return;
+    }
     const res = await fetch('/api/sync/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -136,6 +210,16 @@ export default function App() {
   };
 
   const handleUpdateConfig = async (partial: Partial<SyncConfig>) => {
+    if (localMode && workspace) {
+      const nextState: CleaningWorkspaceState = {
+        ...workspace,
+        syncConfig: { ...workspace.syncConfig, ...partial },
+      };
+      saveLocalWorkspace(nextState);
+      setWorkspace(nextState);
+      showNotice('同步策略与合规基准已更新');
+      return;
+    }
     const res = await fetch('/api/sync/config', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -157,6 +241,60 @@ export default function App() {
     reviewNote: string;
     checklist: { id: string; passed: boolean; note?: string }[];
   }) => {
+    if (localMode && workspace) {
+      const zone = ZONE_MAP[payload.zoneId];
+      const checklist = zone.checklistTemplates.map((tpl) => {
+        const matched = payload.checklist.find((item) => item.id === tpl.id);
+        return {
+          id: tpl.id,
+          label: tpl.label,
+          passed: matched ? matched.passed : true,
+          critical: tpl.critical,
+          note: matched?.note,
+        };
+      });
+      const { score, status } = evaluateRecordScore(
+        payload.zoneId,
+        checklist,
+        workspace.syncConfig.complianceThreshold
+      );
+      const now = new Date();
+      const yyyy = now.getFullYear();
+      const mm = String(now.getMonth() + 1).padStart(2, '0');
+      const dd = String(now.getDate()).padStart(2, '0');
+      const record: CleaningRecord = {
+        id: `CLN-${yyyy}${mm}${dd}-${Math.floor(1000 + Math.random() * 8999)}`,
+        storeId: payload.storeId,
+        zoneId: payload.zoneId,
+        shift: payload.shift,
+        inspector: payload.inspector,
+        score,
+        status,
+        onTime: payload.onTime,
+        durationMinutes: payload.durationMinutes,
+        checklist,
+        source: 'manual',
+        recordedAt: now.toISOString(),
+        syncedAt: now.toISOString(),
+        reviewed: status === 'compliant',
+        reviewNote: payload.reviewNote || undefined,
+        remediationStatus: status === 'non_compliant' ? 'pending' : 'none',
+      };
+      const nextState: CleaningWorkspaceState = {
+        ...workspace,
+        stores: workspace.stores.map((s) =>
+          s.id === payload.storeId
+            ? { ...s, lastSyncAt: now.toISOString(), terminalStatus: 'connected' }
+            : s
+        ),
+        records: [record, ...workspace.records].slice(0, 600),
+      };
+      saveLocalWorkspace(nextState);
+      setWorkspace(nextState);
+      showNotice(`已录入记录 ${record.id}（${record.score}分）`);
+      return;
+    }
+
     const res = await fetch('/api/records', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -178,6 +316,30 @@ export default function App() {
       reviewNote?: string;
     }
   ) => {
+    if (localMode && workspace) {
+      const nextState: CleaningWorkspaceState = {
+        ...workspace,
+        records: workspace.records.map((r) =>
+          r.id === id
+            ? {
+                ...r,
+                reviewed:
+                  patch.remediationStatus === 'resolved'
+                    ? true
+                    : patch.reviewed ?? r.reviewed,
+                remediationStatus: patch.remediationStatus ?? r.remediationStatus,
+                reviewNote:
+                  patch.reviewNote !== undefined ? patch.reviewNote : r.reviewNote,
+              }
+            : r
+        ),
+      };
+      saveLocalWorkspace(nextState);
+      setWorkspace(nextState);
+      showNotice('核查与整改状态已更新');
+      return;
+    }
+
     const res = await fetch(`/api/records/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -190,6 +352,18 @@ export default function App() {
   };
 
   const handleDeleteRecord = async (id: string) => {
+    if (localMode && workspace) {
+      const nextState: CleaningWorkspaceState = {
+        ...workspace,
+        records: workspace.records.filter((r) => r.id !== id),
+      };
+      saveLocalWorkspace(nextState);
+      setWorkspace(nextState);
+      setSelectedRecordId(null);
+      showNotice('已删除该条清洁记录');
+      return;
+    }
+
     const res = await fetch(`/api/records/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
@@ -201,6 +375,17 @@ export default function App() {
   };
 
   const handleImportCsv = async (csvText: string) => {
+    if (localMode && workspace) {
+      const { nextState, importedCount, skipped } = importCsvIntoState(
+        workspace,
+        csvText
+      );
+      saveLocalWorkspace(nextState);
+      setWorkspace(nextState);
+      showNotice(`批量导入成功：新增 ${importedCount} 条记录`);
+      return { importedCount, skipped };
+    }
+
     const res = await fetch('/api/import/csv', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
