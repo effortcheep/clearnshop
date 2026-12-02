@@ -1,0 +1,8 @@
+{
+  "name": "净序 · 门店清洁合规比对平台",
+  "description": "自动同步多门店清洁作业记录并生成多维度数据对比报表，助力管理者实时评估各门店清洁合规水平与异常整改。",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
